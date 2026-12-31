@@ -1,5 +1,6 @@
 /** Fenced and XML regions that `/shake` can replace with recovery placeholders. */
 import { parseSpillUrl, spillUrl } from "./spill-url";
+import { fenceMarker } from "./template";
 
 // Match prompt formatting: XML tags start at column zero and use lowercase names.
 const OPENING_XML = /^<([a-z_-]+)(?:\s+[^>]*)?>$/;
@@ -28,7 +29,8 @@ export const IRC_TAG = "irc";
  */
 export function shakeBlockRanges(text: string, envelopeTag?: string): Array<{ start: number; end: number }> {
 	const ranges: Array<{ start: number; end: number }> = [];
-	let fenceStart = -1;
+	let fenceStart = 0;
+	let openFence: string | undefined;
 	const tagStack: string[] = [];
 	let xmlStart = -1;
 	let lineStart = 0;
@@ -36,14 +38,16 @@ export function shakeBlockRanges(text: string, envelopeTag?: string): Array<{ st
 		if (i !== text.length && text[i] !== "\n") continue;
 		const line = text.slice(lineStart, i);
 		const trimmedStart = line.trimStart();
-		if (trimmedStart.startsWith("```") || trimmedStart.startsWith("~~~")) {
-			if (fenceStart < 0) {
-				fenceStart = lineStart;
-			} else {
+		const marker = fenceMarker(trimmedStart.endsWith("\r") ? trimmedStart.slice(0, -1) : trimmedStart, openFence);
+		if (marker) {
+			if (openFence) {
 				ranges.push({ start: fenceStart, end: i });
-				fenceStart = -1;
+				openFence = undefined;
+			} else {
+				fenceStart = lineStart;
+				openFence = marker;
 			}
-		} else if (fenceStart < 0) {
+		} else if (!openFence) {
 			const open = line.length === trimmedStart.length ? OPENING_XML.exec(line) : null;
 			if (open && open[1] !== envelopeTag) {
 				if (tagStack.length === 0) xmlStart = lineStart;
