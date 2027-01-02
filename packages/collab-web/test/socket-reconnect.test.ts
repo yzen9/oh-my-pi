@@ -97,7 +97,9 @@ it("returns to live when a restarted relay sees the guest before the host", asyn
 	sockets[1]!.open();
 	sockets[1]!.close(4004, "no such room");
 	expect(client.getSnapshot().phase).toBe("reconnecting");
-	vi.advanceTimersByTime(2_000);
+	vi.advanceTimersByTime(1_000);
+	expect(sockets).toHaveLength(2);
+	vi.advanceTimersByTime(1_000);
 	sockets[2]!.open();
 	await welcome(sockets[2]!);
 	expect(client.getSnapshot().phase).toBe("live");

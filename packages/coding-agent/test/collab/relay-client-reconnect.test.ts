@@ -133,7 +133,9 @@ describe("CollabSocket guest room recovery", () => {
 		ws(1).open();
 		ws(1).relayClose(4004, "no such room");
 		expect(reconnects()).toEqual([true, true]);
-		vi.advanceTimersByTime(2_000);
+		vi.advanceTimersByTime(1_000);
+		expect(instances).toHaveLength(2);
+		vi.advanceTimersByTime(1_000);
 		ws(2).open();
 		expect(socket.isOpen).toBe(true);
 
