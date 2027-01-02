@@ -9,13 +9,15 @@
  * units. The helper never throws, always returns something under
  * {@link MAX_REPLICATED_PAYLOAD_BYTES}, and keeps the entry's id/parentId.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { rewriteEnvelopePeer, unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import {
+	captureReplicatedEntry,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
-	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	type ReplicatedEntry,
 	replicationByteLength,
@@ -26,6 +28,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { hostContext, joinRawGuest, runDeferred, sessionHeader, startHost } from "../helpers/tcodingagen21";
 import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
 
@@ -108,6 +111,21 @@ function blobEntry(id: string, parentId: string | null, blob: unknown, content =
 		timestamp: "2026-09-13T00:00:00Z",
 		message: { role: "user", content, timestamp: 0, blob },
 	} as unknown as ReplicatedEntry;
+}
+
+/** A spill store in a directory of its own. */
+function coldStore(): ColdStore {
+	const dir = TempDir.createSync("omp-collab-cold-");
+	cleanups.push(() => dir.removeSync());
+	const store = ColdStore.open(dir.path());
+	if (!store) throw new Error("cold store unavailable");
+	return store;
+}
+
+/** Move a message entry's content to disk, as the session manager does below a compaction. */
+function stowContent(store: ColdStore, entry: SessionEntry): void {
+	if (entry.type !== "message") throw new Error("expected message");
+	expect(store.stow(entry.message, "content")).toBe(true);
 }
 
 /** 17 MiB of size living in one object key, which no string/array pass may drop. */
@@ -216,11 +234,11 @@ describe("collab snapshot trains over a real relay", () => {
 	});
 
 	it("streams cold content in order without warming the host journal", async () => {
-		const store = ColdStore.open(process.cwd())!;
+		const store = coldStore();
 		const history = Array.from({ length: 16 }, (_, i) => {
 			const entry = userMessage(`m${i}`, i ? `m${i - 1}` : null, `${i}:${"x".repeat(80_000)}`);
+			stowContent(store, entry);
 			if (entry.type !== "message") throw new Error("expected message");
-			expect(store.stow(entry.message, "content")).toBe(true);
 			return entry;
 		});
 		const { frames, entries } = await snapshotTrain(history);
@@ -229,6 +247,112 @@ describe("collab snapshot trains over a real relay", () => {
 		for (const [i, entry] of history.entries()) {
 			expect(Object.getOwnPropertyDescriptor(entry.message, "content")?.get).toBeFunction();
 			expect(entries[i]).toMatchObject({ message: { content: `${i}:${"x".repeat(80_000)}` } });
+		}
+	});
+
+	it("ships the journal as of hello when it changes before the train drains", async () => {
+		const store = coldStore();
+		const manager = SessionManager.inMemory();
+		const filler = "x".repeat(4096);
+		const add = (id: string, parentId: string | null) => {
+			const content = [{ type: "text" as const, text: `${id}:${filler}` }];
+			const message = { role: "user" as const, content, timestamp: 0 };
+			manager.ingestReplicatedEntry({
+				type: "message",
+				id,
+				parentId,
+				timestamp: "2026-09-13T00:00:00Z",
+				message,
+			});
+			return message;
+		};
+		const hot = add("hot", null);
+		const warm = add("warm", "hot");
+		const replaced = add("replaced", "warm");
+		const loaded = add("loaded", "replaced");
+		for (const message of [warm, replaced, loaded]) expect(store.stow(message, "content")).toBe(true);
+		// Loaded and edited before hello: memory is newer than the spilled copy.
+		warm.content[0]!.text = "warm, edited before hello";
+
+		const sendBatch = CollabSocket.prototype.sendBatch;
+		const queued = spyOn(CollabSocket.prototype, "sendBatch").mockImplementation(function (
+			this: CollabSocket,
+			...args
+		) {
+			const admitted = sendBatch.apply(this, args);
+			hot.content[0]!.text = "edited after hello";
+			hot.content.push({ type: "text", text: "added after hello" });
+			warm.content[0]!.text = "edited after hello";
+			replaced.content = [{ type: "text", text: "replaced after hello" }];
+			loaded.content[0]!.text = "edited after hello";
+			manager.ingestReplicatedEntry(userMessage("appended", "loaded", "appended after hello"));
+			return admitted;
+		});
+		try {
+			const { frames, entries } = await snapshotTrain(manager);
+			expect(queued).toHaveBeenCalledTimes(1);
+			expect(frames.find(frame => frame.t === "welcome")).toMatchObject({ entryCount: 4 });
+			expect(entries.map(entry => [entry.id, entry.type === "message" && entry.message])).toEqual(
+				[
+					["hot", `hot:${filler}`],
+					["warm", "warm, edited before hello"],
+					["replaced", `replaced:${filler}`],
+					["loaded", `loaded:${filler}`],
+				].map(([id, text]) => [id, { role: "user", content: [{ type: "text", text }], timestamp: 0 }]),
+			);
+		} finally {
+			queued.mockRestore();
+		}
+	});
+
+	it("substitutes a placeholder for a message without content when stripping images", async () => {
+		const malformed = {
+			type: "message",
+			id: "malformed-1",
+			parentId: "filler-1",
+			timestamp: "2026-09-13T00:00:01Z",
+			message: { role: "toolResult", toolCallId: "call-1", toolName: "read", timestamp: 0 },
+		} as unknown as ReplicatedEntry;
+		const { frames, entries, entry } = await snapshotTrain([
+			userMessage("filler-1", null, "x".repeat(25 * MiB)),
+			malformed,
+			userMessage("last-1", "malformed-1", "after"),
+		]);
+		expect(frames.find(frame => frame.t === "welcome")).toMatchObject({ entryCount: 3 });
+		expect(entry("malformed-1")).toMatchObject({
+			type: "custom_message",
+			customType: COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+			parentId: "filler-1",
+		});
+		expect(replicaBranch(entries)).toEqual(["filler-1", "malformed-1", "last-1"]);
+	});
+
+	it("substitutes a placeholder for an entry whose cold content cannot be read", async () => {
+		const store = coldStore();
+		const history = [
+			userMessage("before-1", null, "b".repeat(3000)),
+			userMessage("broken-1", "before-1", "x".repeat(5000)),
+			userMessage("after-1", "broken-1", "a".repeat(4000)),
+		];
+		for (const entry of history) stowContent(store, entry);
+		const readSync = fs.readSync;
+		const broken = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+			// The spilled JSON of `broken-1`, told apart by its size.
+			if ((args[1] as Buffer).byteLength === 5002) throw new Error("EIO: i/o error, read");
+			return readSync(...args);
+		}) as typeof fs.readSync);
+		try {
+			const { frames, entries, entry } = await snapshotTrain(history);
+			expect(frames.find(frame => frame.t === "welcome")).toMatchObject({ entryCount: 3 });
+			expect(entry("broken-1")).toMatchObject({
+				type: "custom_message",
+				customType: COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+				parentId: "before-1",
+			});
+			expect(entry("after-1")).toMatchObject({ type: "message", message: { content: "a".repeat(4000) } });
+			expect(replicaBranch(entries)).toEqual(["before-1", "broken-1", "after-1"]);
+		} finally {
+			broken.mockRestore();
 		}
 	});
 
@@ -345,7 +469,27 @@ describe("serializeReplicatedEvent (#11433)", () => {
 	});
 });
 
-describe("copyForReplication JSON contract (PR #11999 review)", () => {
+describe("captureReplicatedEntry JSON contract (PR #11999 review)", () => {
+	/** The captured copy of `details`, where extension payloads live. */
+	const capture = (details: unknown): unknown => {
+		const size = { retainedBytes: 0, minimumBytes: 0, unserializable: false };
+		const entry = captureReplicatedEntry(
+			{
+				type: "custom_message",
+				id: "m1",
+				parentId: null,
+				timestamp: "2026-09-13T00:00:00Z",
+				customType: "note",
+				content: "",
+				display: true,
+				details,
+			},
+			size,
+		);
+		if (entry.type !== "custom_message") throw new Error("expected the captured custom message");
+		return entry.details;
+	};
+
 	it("preserves own __proto__ keys as data instead of mutating the clone's prototype", () => {
 		const value: Record<string, unknown> = Object.create(null);
 		Object.defineProperty(value, "__proto__", {
@@ -356,18 +500,17 @@ describe("copyForReplication JSON contract (PR #11999 review)", () => {
 		});
 		value.normal = "metadata";
 
-		const copy = copyForReplication(value) as Record<string, unknown>;
+		const copy = capture(value);
 		expect(Object.getPrototypeOf(copy)).toBe(null);
-		expect(Object.hasOwn(copy, "__proto__")).toBe(true);
 		expect(JSON.stringify(copy)).toBe('{"__proto__":{"injected":true},"normal":"metadata"}');
 		// One level down, exactly where an extension payload would carry it.
-		const nested = copyForReplication({ details: value }) as { details: Record<string, unknown> };
-		expect(Object.hasOwn(nested.details, "__proto__")).toBe(true);
-		expect(JSON.stringify(nested.details)).toContain("injected");
+		expect(JSON.stringify(capture({ nested: value }))).toBe(
+			'{"nested":{"__proto__":{"injected":true},"normal":"metadata"}}',
+		);
 	});
 
 	it("honors own toJSON on snapshot leaves instead of walking them as empty objects", () => {
-		const copy = copyForReplication({ details: { at: new Date("2026-09-13T12:00:00.000Z"), label: "x" } });
+		const copy = capture({ details: { at: new Date("2026-09-13T12:00:00.000Z"), label: "x" } });
 		expect(JSON.stringify(copy)).toBe('{"details":{"at":"2026-09-13T12:00:00.000Z","label":"x"}}');
 		expect(replicationByteLength(copy)).not.toBe(null);
 	});

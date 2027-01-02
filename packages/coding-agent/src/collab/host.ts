@@ -68,6 +68,7 @@ import {
 	captureReplicatedEntry,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	MAX_REPLICATED_PAYLOAD_BYTES,
+	omitReplicatedEntry,
 	oversizedEntryNotice,
 	type ReplicatedEntry,
 	replicationByteLength,
@@ -201,6 +202,8 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  * and the seal step care about — not UTF-16 code units (#11433).
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
+/** Longest the host serializes a snapshot before giving the event loop a turn. */
+const SNAPSHOT_SLICE_MS = 5;
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
 /**
@@ -1096,7 +1099,7 @@ export class CollabHost {
 	 */
 	*#needsImageStrip(entries: readonly ReplicatedEntry[]): Generator<undefined, boolean> {
 		let bytes = 0;
-		let deadline = performance.now() + 5;
+		let deadline = performance.now() + SNAPSHOT_SLICE_MS;
 		for (const entry of entries) {
 			const length = readColdTransiently(() => replicationByteLength(entry));
 			if (length === null) return true;
@@ -1104,7 +1107,7 @@ export class CollabHost {
 			if (bytes > WELCOME_IMAGE_STRIP_THRESHOLD) return true;
 			if (performance.now() >= deadline) {
 				yield undefined;
-				deadline = performance.now() + 5;
+				deadline = performance.now() + SNAPSHOT_SLICE_MS;
 			}
 		}
 		return false;
@@ -1124,28 +1127,42 @@ export class CollabHost {
 		}
 		let batch: string[] = [];
 		let bytes = 0;
-		let deadline = performance.now() + 5;
+		let stripped = 0;
+		let omitted = 0;
+		let omitError: unknown;
+		let deadline = performance.now() + SNAPSHOT_SLICE_MS;
 		const pending: (ReplicatedEntry | undefined)[] = entries;
 		for (let i = 0; i < pending.length; i++) {
 			const entry = pending[i]!;
 			pending[i] = undefined;
-			if (strip && entry.type === "message") stripImagesFromMessage(entry.message);
-			const { json } = serializeReplicatedEntry(entry);
+			let json: string;
+			try {
+				if (strip && entry.type === "message") stripped += stripImagesFromMessage(entry.message);
+				json = serializeReplicatedEntry(entry).json;
+			} catch (error) {
+				// This runs in the socket's send pump, where a throw ends the room for
+				// every guest: a malformed record or failed cold read costs only its entry.
+				omitted++;
+				omitError = error;
+				json = omitReplicatedEntry(entry, null, "could not be read").json;
+			}
 			const length = Buffer.byteLength(json);
 			if (batch.length && bytes + length > SNAPSHOT_CHUNK_BYTES) {
 				yield encodeSnapshotChunk(batch, false);
 				batch = [];
 				bytes = 0;
 				yield undefined;
-				deadline = performance.now() + 5;
+				deadline = performance.now() + SNAPSHOT_SLICE_MS;
 			}
 			batch.push(json);
 			bytes += length;
 			if (performance.now() >= deadline) {
 				yield undefined;
-				deadline = performance.now() + 5;
+				deadline = performance.now() + SNAPSHOT_SLICE_MS;
 			}
 		}
+		if (strip) logger.info("collab welcome exceeded size threshold; stripped images", { stripped });
+		if (omitted > 0) logger.warn("collab welcome omitted unreadable entries", { omitted, error: String(omitError) });
 		yield encodeSnapshotChunk(batch, true);
 		yield* asks;
 	}

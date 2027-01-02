@@ -67,6 +67,7 @@
 - Starting without cached model lists no longer builds bundled model rows for built-in providers that have no credential until the catalog is actually read ([#25337](https://github.com/can1357/oh-my-pi/issues/25337), [#25362](https://github.com/can1357/oh-my-pi/pull/25362) by [@krishna-bairagi](https://github.com/krishna-bairagi)).
 - Fixed a subagent losing its parent agent's message during compaction when that message had arrived while the subagent was idle. Smolscan left it out, shake could cut it, and Spotlight ranked history against an older request. ([#25366](https://github.com/can1357/oh-my-pi/pull/25366) by [@Xytronix](https://github.com/Xytronix))
 - A Spotlight reply that breaks off or stalls no longer makes `find` fail, stops an idle compaction or leaves a tool result unshaped ([#25367](https://github.com/can1357/oh-my-pi/pull/25367) by [@Xytronix](https://github.com/Xytronix))
+- Fixed freezes and memory spikes when guests join or rejoin a large collab session ([#25079](https://github.com/can1357/oh-my-pi/issues/25079), [#25311](https://github.com/can1357/oh-my-pi/pull/25311) by [@yzen9](https://github.com/yzen9))
 - When the agent ends its turn with a question, the form for your answer now comes from your `smol` model and its `retry.fallbackChains.smol`, or from your default model if `smol` isn't set. The request could go to a model you never chose, such as Haiku on OpenRouter ([#25260](https://github.com/can1357/oh-my-pi/issues/25260), [#25395](https://github.com/can1357/oh-my-pi/pull/25395) by [@ArcueidMP](https://github.com/ArcueidMP)).
 
 ## [19.9.2] - 2027-01-01
@@ -99,7 +100,6 @@
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
 - Disabling the retry delay ceiling no longer lets a configured model fallback take precedence over a same-provider account that is about to unblock ([#25175](https://github.com/can1357/oh-my-pi/pull/25175) by [@eggpeat](https://github.com/eggpeat))
 - Automatic Spotlight compaction and shake no longer replace tool results or messages the model has not read yet; if more room is needed, the next compaction method runs ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
-- Fixed freezes and memory spikes when guests join or rejoin a large collab session ([#25079](https://github.com/can1357/oh-my-pi/issues/25079))
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))

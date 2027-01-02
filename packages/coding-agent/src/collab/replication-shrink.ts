@@ -309,31 +309,6 @@ export function captureReplicatedEntry(entry: ReplicatedEntry, size: SnapshotSiz
 }
 
 /**
- * Deep-copy `value` under the same depth bound the shrink passes use, without
- * clipping a single string or array.
- *
- * `structuredClone` throws `RangeError` on a payload nested past the engine's
- * recursion limit, and a copy that throws inside the host's hello handler
- * lands *before* {@link serializeReplicatedEntry} gets the chance to bound the
- * offending entry, so the joining guest never receives its `final` chunk
- * (issue #11433). The host copies through the walk instead — today only for a
- * snapshot entry that does not serialize as-is and must have its images
- * stripped — which degrades only the too-deep branch, and the entry still
- * arrives with its `id`/`parentId` intact.
- *
- * Bounded, not lossless: nesting past {@link MAX_REPLICATED_DEPTH} and repeated
- * ancestors become markers, exactly as in the shrink passes. Session entries are
- * JSON by construction (persisted as JSONL, shipped as JSON), so the walk's
- * container handling is not a narrowing for the values the host copies through
- * it: own `__proto__` keys survive as data (dictionary destinations) and own
- * `toJSON` methods are honored, matching what `JSON.stringify` emits for the
- * replica JSONL and the sealed wire frame (PR #11999 review).
- */
-export function copyForReplication<T>(value: T): T {
-	return shrinkWalk(value, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY) as T;
-}
-
-/**
  * Best-effort shape-preserving shrink: long strings head-truncated, long
  * array tails head-clipped, nesting past {@link MAX_REPLICATED_DEPTH} elided.
  *
@@ -354,9 +329,24 @@ function shrinkPayloadShape<T>(value: T): { value: T; json: string | null } {
 	return { value, json: null };
 }
 
-/** Describe a payload that could not be shrunk, for the guest-facing marker. */
-function omittedDetail(type: string, bytes: number | null): string {
-	return bytes === null ? `${type} entry` : `${type} entry, ${bytes} bytes`;
+/** The typed placeholder a guest receives in place of `entry`, keeping its place in the branch. */
+export function omitReplicatedEntry(
+	entry: ReplicatedEntry,
+	bytes: number | null,
+	reason: string,
+): SerializedReplication<ReplicatedEntry> {
+	const detail = bytes === null ? `${entry.type} entry` : `${entry.type} entry, ${bytes} bytes`;
+	const placeholder: ReplicatedEntry = {
+		type: "custom_message",
+		id: entry.id,
+		parentId: entry.parentId,
+		timestamp: entry.timestamp,
+		runtime: entry.runtime,
+		customType: COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+		display: true,
+		content: `…[${detail} omitted for collab session: ${reason}]`,
+	};
+	return { value: placeholder, json: JSON.stringify(placeholder) };
 }
 
 /**
@@ -380,25 +370,14 @@ function omittedDetail(type: string, bytes: number | null): string {
  * Typed on the host's own entry union rather than the wire skeleton: the
  * frame carries the rich entry and only *serializes* into the wire shape.
  *
- * Never throws: it is called from the `onEntryAppended` chokepoint, whose
- * caller swallows exceptions, and from the snapshot chunker, where a throw
- * would strand the guest without a `final` chunk.
+ * Throws only when a field stowed on disk cannot be read back; the snapshot
+ * chunker substitutes {@link omitReplicatedEntry} for that. Entries reaching it
+ * from the `onEntryAppended` chokepoint are still in memory.
  */
 export function serializeReplicatedEntry(entry: ReplicatedEntry): SerializedReplication<ReplicatedEntry> {
 	const shrunk = shrinkPayloadShape(entry);
 	if (shrunk.json !== null) return { value: shrunk.value, json: shrunk.json };
-	const detail = omittedDetail(entry.type, replicationByteLength(entry));
-	const placeholder: ReplicatedEntry = {
-		type: "custom_message",
-		id: entry.id,
-		parentId: entry.parentId,
-		timestamp: entry.timestamp,
-		runtime: entry.runtime,
-		customType: COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
-		display: true,
-		content: `…[${detail} omitted for collab session: too large to replicate]`,
-	};
-	return { value: placeholder, json: JSON.stringify(placeholder) };
+	return omitReplicatedEntry(entry, replicationByteLength(entry), "too large to replicate");
 }
 
 /**
