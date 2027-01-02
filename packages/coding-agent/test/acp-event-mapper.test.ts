@@ -497,6 +497,19 @@ describe("ACP event mapper", () => {
 		}
 	});
 
+	it("omits a fallback message that repeats a text block except for surrounding whitespace", () => {
+		const blocks = [
+			{ type: "text", text: "done" },
+			{ type: "text", text: " done" },
+		];
+		expect(one(end("custom", { content: blocks, message: "done\n" })).content).toEqual([text("done"), text(" done")]);
+		expect(one(end("custom", { content: blocks, message: "other\n" })).content).toEqual([
+			text("done"),
+			text(" done"),
+			text("other\n"),
+		]);
+	});
+
 	it("does not serialize a wait progress envelope into content text", () => {
 		const partialResult = {
 			content: [{ type: "text", text: "" }],

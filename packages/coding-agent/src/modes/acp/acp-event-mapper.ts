@@ -865,7 +865,13 @@ function extractToolCallContent(value: unknown, options: AcpEventMapperOptions):
 	if (!fallbackText) {
 		return content;
 	}
-	if (hasEquivalentTextContent(content, fallbackText)) {
+	const trimmedFallback = fallbackText.trim();
+	if (
+		content.some(
+			item =>
+				item.type === "content" && item.content.type === "text" && item.content.text.trim() === trimmedFallback,
+		)
+	) {
 		return content;
 	}
 	return [...content, textToolCallContent(fallbackText)];
