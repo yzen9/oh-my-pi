@@ -330,7 +330,10 @@ export class SessionLeaseRefusal extends Error {
 		super(message);
 	}
 }
-const failedProfiles = new Map<string, { error: SessionLeaseRefusal; recover: () => void; count: number }>();
+const failedProfiles = new Map<
+	string,
+	{ error: SessionLeaseRefusal; recover: () => void; refused: Map<HeldLease, string> }
+>();
 let retry: Timer | undefined;
 
 /** Only a grant or the last local holder giving up its claim can lift a refusal. */
@@ -339,9 +342,14 @@ function leaveOffline(lease: HeldLease): void {
 	if (lease.refusal) {
 		lease.refusal = undefined;
 		const failed = failedProfiles.get(lease.profile)!;
-		if (--failed.count === 0) {
+		failed.refused.delete(lease);
+		const [blocker] = failed.refused.values();
+		if (blocker === undefined) {
 			failedProfiles.delete(lease.profile);
 			failed.recover();
+		} else {
+			// Managers latched this error; it must not keep naming a claim that is no longer refused.
+			failed.error.message = blocker;
 		}
 	}
 	if (!offline.size && retry) {
@@ -359,10 +367,10 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 	let failed = failedProfiles.get(lease.profile);
 	if (!failed) {
 		const { promise, resolve } = Promise.withResolvers<void>();
-		failed = { error: new SessionLeaseRefusal(message, promise), recover: resolve, count: 0 };
+		failed = { error: new SessionLeaseRefusal(message, promise), recover: resolve, refused: new Map() };
 		failedProfiles.set(lease.profile, failed);
 	}
-	failed.count++;
+	failed.refused.set(lease, message);
 	logger.error("Could not enroll an offline session lease; retrying", { error: message });
 }
 

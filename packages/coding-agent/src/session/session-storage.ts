@@ -95,6 +95,11 @@ export interface SessionStorageWriter {
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
 	flushSync?(): void;
+	/**
+	 * Throw while the writer's lease does not permit a write. A rewrite checks this before it closes the
+	 * writer: closing drops the refused claim, and with it the retry that lets saving resume.
+	 */
+	assertHeld?(): void;
 	/** False once close() has begun/finished. */
 	isOpen(): boolean;
 	close(): Promise<void>;
@@ -570,6 +575,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	flushSync(): void {
 		if (this.#error) throw this.#error;
+	}
+
+	assertHeld(): void {
+		this.#lease?.assertHeld();
 	}
 
 	isOpen(): boolean {

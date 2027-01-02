@@ -1687,6 +1687,7 @@ export class SessionManager {
 					try {
 						using _writer = manager.#moveWriter.enter();
 						manager.#rewriteSynchronously();
+						if (!manager.#diskFailure) manager.#notifyDurableEntries();
 					} catch (err) {
 						manager.#noteDiskFailure(err);
 					}
@@ -2036,6 +2037,8 @@ export class SessionManager {
 			return;
 		}
 		if (!this.#persist || !this.#sessionFile) return;
+		// Nothing was written and a repair would be refused too; the refusal's own recovery saves the journal.
+		if (operationError instanceof SessionLeaseRefusal && this.#diskFailure === operationError) throw operationError;
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
 		this.#diskEpoch++;
@@ -2312,6 +2315,7 @@ export class SessionManager {
 
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
+			this.#writer?.assertHeld?.();
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -2457,6 +2461,7 @@ export class SessionManager {
 					body = step.value;
 				}
 
+				this.#writer?.assertHeld?.();
 				this.#atomicRewriteFenceEpoch = epoch;
 				await this.#closeWriterHandle();
 				if (this.#diskEpoch !== epoch) return false;
@@ -3996,6 +4001,8 @@ export class SessionManager {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
+				// Refused before any of the batch landed: the rollback is complete, and saving resumes by itself.
+				if (repairError instanceof SessionLeaseRefusal && this.#expectedDiskSize === appendStart) throw repairError;
 				throw this.#latchIndeterminate(operationError, [toError(repairError)]);
 			}
 			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));

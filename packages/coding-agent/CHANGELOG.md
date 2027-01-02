@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Sessions opened offline now resume saving pending changes automatically after another writer releases the session ([#25077](https://github.com/can1357/oh-my-pi/issues/25077), [#25312](https://github.com/can1357/oh-my-pi/pull/25312) by [@yzen9](https://github.com/yzen9))
 - One-shot Public Web searches such as `omp q --model web/public "query"` now exit as soon as their results print instead of about 5 seconds later ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
 - A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#24239](https://github.com/can1357/oh-my-pi/pull/24239) by [@jorgoose](https://github.com/jorgoose)).
 - OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
@@ -99,7 +100,6 @@
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
 - Disabling the retry delay ceiling no longer lets a configured model fallback take precedence over a same-provider account that is about to unblock ([#25175](https://github.com/can1357/oh-my-pi/pull/25175) by [@eggpeat](https://github.com/eggpeat))
 - Automatic Spotlight compaction and shake no longer replace tool results or messages the model has not read yet; if more room is needed, the next compaction method runs ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
-- Sessions opened offline now resume saving pending changes automatically after another writer releases the session ([#25077](https://github.com/can1357/oh-my-pi/issues/25077)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))

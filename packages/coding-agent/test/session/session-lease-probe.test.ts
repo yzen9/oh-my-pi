@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -13,10 +13,10 @@ import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
-import { SessionManager } from "../../src/session/session-manager";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
+const MANAGER = path.join(import.meta.dir, "../../src/session/session-manager.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
 
@@ -152,6 +152,98 @@ await lines.next();`,
 			child.stdin.flush();
 			return next();
 		},
+		async [Symbol.asyncDispose]() {
+			child.kill("SIGKILL");
+			await child.exited;
+		},
+	};
+}
+
+/**
+ * Like {@link offlineRealm}, for a saved session with an open append descriptor in profile `dir`. Each call runs one
+ * operation there. Its enrollment timer never fires by itself: "enroll" runs it with every backoff elapsed and waits
+ * for the answers. Operations that can be refused return "ok" or the error's message.
+ */
+async function journalRealm(dir: TempDir) {
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`
+import { FileSessionStorage, probeSessionLeases, tryAcquireSessionLease } from ${JSON.stringify(STORAGE)};
+import { SessionManager } from ${JSON.stringify(MANAGER)};
+const dir = process.argv.at(-1);
+const setInterval = globalThis.setInterval;
+let run;
+globalThis.setInterval = (fn, ms) => ms === 500 ? ((run = fn), setInterval(() => {}, 60_000)) : setInterval(fn, ms);
+const storage = new FileSessionStorage(dir);
+const manager = await SessionManager.inMemory(dir).persistCopy({ sessionDir: dir, suppressBreadcrumb: true }, storage);
+manager.appendCustomEntry("before");
+const attempt = async act => {
+	try {
+		await act();
+		return "ok";
+	} catch (error) {
+		return error.message;
+	}
+};
+const now = Date.now;
+let skipped = 0;
+const ops = {
+	append: name => void manager.appendCustomEntry(name),
+	batch: name => attempt(() => manager.appendEntriesAtomically(() => manager.appendCustomEntry(name))),
+	rename: title => attempt(() => manager.setSessionName(title)),
+	flush: () => attempt(() => manager.flush()),
+	claim: id => storage.claimSession(id, dir + "/" + id + ".jsonl", { managed: true, draftCwd: dir }) !== null,
+	enroll: async () => {
+		// The worker keeps the 1 s probe backoff described in offlineRealm on its own clock, which Date cannot advance.
+		if (process.platform === "win32" && !skipped) await Bun.sleep(1_100);
+		skipped += 31_000;
+		Date.now = () => now() + skipped;
+		run();
+		probeSessionLeases(["other"], dir); // A probe waits for every enrollment's answer.
+		return attempt(() => tryAcquireSessionLease("other", dir).release());
+	},
+};
+const reply = value => process.stdout.write(JSON.stringify(value ?? null));
+reply({ id: manager.getSessionId(), file: manager.getSessionFile() });
+for await (const line of console) {
+	const [op, arg] = JSON.parse(line);
+	reply(await ops[op](arg));
+}`,
+			dir.path(),
+		],
+		{
+			// Renaming also records the title in the profile's session index.
+			env: { ...process.env, HOME: dir.path(), USERPROFILE: dir.path(), PI_CODING_AGENT_DIR: dir.join("agent") },
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "inherit",
+		},
+	);
+	const output = child.stdout.getReader();
+	const next = async () => JSON.parse(new TextDecoder().decode((await output.read()).value));
+	const { id, file }: { id: string; file: string } = await next();
+	return {
+		id,
+		file,
+		call(
+			op: "append" | "batch" | "rename" | "flush" | "claim" | "enroll",
+			arg?: string,
+		): Promise<string | boolean | null> {
+			child.stdin.write(`${JSON.stringify([op, arg])}\n`);
+			child.stdin.flush();
+			return next();
+		},
+		/** Custom entry types and titles on disk, in order, after the title slot and the header. */
+		saved: () =>
+			fs
+				.readFileSync(file, "utf8")
+				.trimEnd()
+				.split("\n")
+				.slice(2)
+				.map(line => JSON.parse(line))
+				.map(entry => entry.customType ?? entry.title),
 		async [Symbol.asyncDispose]() {
 			child.kill("SIGKILL");
 			await child.exited;
@@ -347,56 +439,105 @@ await lines.return?.();`,
 		expect(await realm.step()).toBe("refused");
 	}, 30_000);
 
-	it("saves held entries without a new edit once the competing writer leaves", async () => {
-		await using daemon = await IsolatedDaemon.create();
-		using dir = TempDir.createSync("omp-lease-recover-");
-		const profile = dir.path();
-		// Let the peer claim first, even when starting the daemon takes several ticks.
-		let ready = false;
-		const interval = globalThis.setInterval;
-		using _timer = vi
-			.spyOn(globalThis, "setInterval")
-			.mockImplementation(((run: () => void, ms?: number) =>
-				interval(ms === 500 ? () => ready && run() : run, ms)) as typeof setInterval);
-		const manager = await SessionManager.inMemory(profile).persistCopy(
-			{ sessionDir: profile, suppressBreadcrumb: true },
-			new FileSessionStorage(profile),
-		);
-		try {
-			manager.appendCustomEntry("before-refusal"); // Hold an open append descriptor too.
-			const journal = Bun.file(manager.getSessionFile()!);
-			const before = await journal.text();
+	it.each([
+		{
+			held: "session",
+			when: "appends",
+			calls: [
+				["append", "first"],
+				["append", "second"],
+			],
+			saved: ["first", "second"],
+		},
+		{
+			held: "session",
+			when: "an append and an atomic batch",
+			calls: [
+				["append", "first"],
+				["batch", "refused"],
+			],
+			saved: ["first"],
+		},
+		{
+			held: "publish",
+			when: "an atomic batch",
+			calls: [
+				["batch", "refused"],
+				["append", "first"],
+			],
+			saved: ["first"],
+		},
+		{
+			held: "publish",
+			when: "an append and a rename",
+			calls: [
+				["append", "first"],
+				["rename", "Title"],
+			],
+			saved: ["first", "Title"],
+		},
+		{
+			held: "publish",
+			when: "a rename",
+			calls: [
+				["rename", "Title"],
+				["append", "first"],
+			],
+			saved: ["Title", "first"],
+		},
+	] as const)(
+		"saves $when refused by another writer's $held claim once that writer leaves",
+		async ({ held, calls, saved }) => {
+			await using daemon = await IsolatedDaemon.create();
+			using dir = TempDir.createSync("omp-lease-recover-");
+			await using realm = await journalRealm(dir);
+			const before = fs.readFileSync(realm.file, "utf8");
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
-			const id = manager.getSessionId();
-			const claim = { profile, key: `session:${id}` };
+			const key = held === "session" ? `session:${realm.id}` : `publish:${realm.file}`;
+			const claim = { profile: dir.path(), key };
+			const refused = expect.stringContaining(`Another writer holds ${key}`);
 			expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
-			ready = true;
-			const other = Bun.randomUUIDv7();
-			await waitFor(() => {
-				try {
-					tryAcquireSessionLease(other, profile)?.release();
-					return false;
-				} catch (error) {
-					if (!(error instanceof Error && error.message.includes("Another writer holds"))) throw error;
-					return true;
-				}
-			}, "refusal of the offline session");
-			manager.appendCustomEntry("pending-first");
-			manager.appendCustomEntry("pending-second");
-			await expect(manager.flush()).rejects.toThrow("Another writer holds");
-			expect(await journal.text()).toBe(before);
+			expect(await realm.call("enroll")).toEqual(refused);
+			for (const [op, name] of calls) expect(await realm.call(op, name)).toEqual(op === "append" ? null : refused);
+			// Still held: a retry must neither write nor give up.
+			expect(await realm.call("enroll")).toEqual(refused);
+			expect(await realm.call("flush")).toEqual(refused);
+			expect(fs.readFileSync(realm.file, "utf8")).toBe(before);
 			await peer.call(SESSION_LEASES_KIND, "release", claim);
-			await waitFor(async () => (await journal.text()).includes("pending-second"), "automatic journal recovery");
-			await manager.flush();
-			expect((await journal.text()).match(/pending-(first|second)/g)).toEqual(["pending-first", "pending-second"]);
-			expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([true]);
-			const next = tryAcquireSessionLease(other, profile);
-			expect(next).not.toBeNull();
-			next?.release();
-		} finally {
-			await manager.close();
-		}
+			expect(await realm.call("enroll")).toBe("ok");
+			expect(await realm.call("flush")).toBe("ok");
+			expect(realm.saved()).toEqual(["before", ...saved]);
+			const params = { profile: dir.path(), ids: [realm.id] };
+			expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([true]);
+			expect(await realm.call("batch", "after")).toBe("ok");
+			expect(realm.saved()).toEqual(["before", ...saved, "after"]);
+		},
+		30_000,
+	);
+
+	it("stays refused, naming the claim still held, until every refused claim is granted", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-two-claims-");
+		await using realm = await journalRealm(dir);
+		const second = Bun.randomUUIDv7();
+		expect(await realm.call("claim", second)).toBe(true);
+		const before = fs.readFileSync(realm.file, "utf8");
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const claims = [realm.id, second].map(id => ({ profile: dir.path(), key: `session:${id}` }));
+		for (const claim of claims) expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+		expect(await realm.call("enroll")).toContain(claims[0].key);
+		await realm.call("append", "pending");
+		expect(await realm.call("flush")).toContain(claims[0].key);
+		await peer.call(SESSION_LEASES_KIND, "release", claims[0]);
+		expect(await realm.call("enroll")).toContain(claims[1].key);
+		expect(await realm.call("flush")).toContain(claims[1].key);
+		expect(fs.readFileSync(realm.file, "utf8")).toBe(before);
+		await peer.call(SESSION_LEASES_KIND, "release", claims[1]);
+		expect(await realm.call("enroll")).toBe("ok");
+		expect(await realm.call("flush")).toBe("ok");
+		expect(realm.saved()).toEqual(["before", "pending"]);
 	}, 30_000);
 
 	it("returns a late grant when the last holder releases during a refusal retry", async () => {
