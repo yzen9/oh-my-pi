@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Answers to end-of-turn forms are no longer lost when an extension or a collab guest sends a message while the form is open ([#25063](https://github.com/can1357/oh-my-pi/issues/25063), [#25296](https://github.com/can1357/oh-my-pi/pull/25296) by [@yzen9](https://github.com/yzen9)).
 - One-shot Public Web searches such as `omp q --model web/public "query"` now exit as soon as their results print instead of about 5 seconds later ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
 - A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#24239](https://github.com/can1357/oh-my-pi/pull/24239) by [@jorgoose](https://github.com/jorgoose)).
 - OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
@@ -104,7 +105,6 @@
 - Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))
 - `local://`, `skill://`, `memory://` and `vault://` paths can name files and folders that start with two dots, such as `local://..notes.md` ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95)).
 - In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in, and GitLab searches cover the whole GitLab host ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
-- Answers to end-of-turn forms are no longer lost when an extension or a collab guest sends a message while the form is open ([#25063](https://github.com/can1357/oh-my-pi/issues/25063)).
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - In a focused subagent view, sending a message or file path that starts with `/` (such as `/src/widget.c:12-34`) now reaches the subagent instead of being blocked as a main-session-only command; registered slash commands and `!`/`$` commands stay gated to the main session ([#25259](https://github.com/can1357/oh-my-pi/pull/25259) by [@eggpeat](https://github.com/eggpeat)).
 - In RPC mode, omp no longer finishes the running turn before it exits when a `/reload` is waiting for that turn ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
